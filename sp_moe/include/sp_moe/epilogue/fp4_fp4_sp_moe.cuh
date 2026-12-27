@@ -36,10 +36,68 @@ __device__ __forceinline__ ReturnVectors pack_return_row(const mma::Accumulator 
 }
 
 // W8A8 PTPC shared expert.
-template <int MTiles>
+template <int MTiles, bool Coalesce = false>
 __device__ __forceinline__ void shared_activation(const Launch& p, const mma::Accumulator (&acc)[MTiles][4],
                                                   int rows, int base, int column, int lane, int row_offset = 0) {
     const float clamp = isa::round_bf16(p.clamp);
+    auto silu_bf16 = [](float g) {
+        return (g < -88.5f) ? -0.f : isa::round_bf16(g * __ppu_sgmdf(g));
+    };
+    if constexpr (Coalesce) {
+        float2 w1g[2][2], w1u[2][2];
+        #pragma unroll
+        for (int tile = 0; tile < 2; ++tile) {
+            const int col_base = (2 * column + tile) * 16 + (lane % 4) * 2;
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int col = col_base + half * 8;
+                w1g[tile][half] = *reinterpret_cast<const float2*>(p.shared_w1_sf + col);
+                w1u[tile][half] = *reinterpret_cast<const float2*>(p.shared_w1_sf + I + col);
+            }
+        }
+        const int sub = lane & 3;
+        #pragma unroll
+        for (int m = 0; m < MTiles; ++m) {
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int first = row_offset + m * TileM + r * 8;
+                if (first >= rows)
+                    continue;
+                const int row = first + lane / 4;
+                const bool live = row < rows;
+                const float scale = live ? p.shared_x_sf[base + row] : 0.f;
+                uint32_t ps[4];
+                #pragma unroll
+                for (int tile = 0; tile < 2; ++tile) {
+                    #pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        const int j0 = half * 4 + r * 2;
+                        const float g0 = fminf(isa::round_bf16(acc[m][tile].v[j0] * scale * w1g[tile][half].x), clamp);
+                        const float u0 = fmaxf(-clamp, fminf(isa::round_bf16(acc[m][tile + 2].v[j0] * scale * w1u[tile][half].x), clamp));
+                        const float g1 = fminf(isa::round_bf16(acc[m][tile].v[j0 + 1] * scale * w1g[tile][half].y), clamp);
+                        const float u1 = fmaxf(-clamp, fminf(isa::round_bf16(acc[m][tile + 2].v[j0 + 1] * scale * w1u[tile][half].y), clamp));
+                        ps[tile * 2 + half] = isa::bf16_pair(silu_bf16(g0) * u0, silu_bf16(g1) * u1);
+                    }
+                }
+                // 4x4 transpose across the four lanes sharing each row to emit coalesced uint4 stores.
+                const uint32_t b0 = __shfl_xor_sync(0xffffffffu, (sub & 1) ? ps[0] : ps[1], 1, 4);
+                const uint32_t t00 = (sub & 1) ? b0 : ps[0];
+                const uint32_t t01 = (sub & 1) ? ps[1] : b0;
+                const uint32_t b1 = __shfl_xor_sync(0xffffffffu, (sub & 1) ? ps[2] : ps[3], 1, 4);
+                const uint32_t t10 = (sub & 1) ? b1 : ps[2];
+                const uint32_t t11 = (sub & 1) ? ps[3] : b1;
+                const uint32_t d0 = __shfl_xor_sync(0xffffffffu, (sub & 2) ? t00 : t10, 2, 4);
+                const uint32_t d1 = __shfl_xor_sync(0xffffffffu, (sub & 2) ? t01 : t11, 2, 4);
+                const uint4 out_v{(sub & 2) ? d0 : t00, (sub & 2) ? d1 : t01,
+                                  (sub & 2) ? t10 : d0, (sub & 2) ? t11 : d1};
+                if (live) {
+                    auto* dst_u4 = reinterpret_cast<uint4*>(p.shared_act + int64_t(base + row) * I) + column * 4 + sub;
+                    isa::store_bypass(dst_u4, out_v);
+                }
+            }
+        }
+        return;
+    }
     #pragma unroll
     for (int m = 0; m < MTiles; ++m) {
         #pragma unroll
@@ -62,9 +120,7 @@ __device__ __forceinline__ void shared_activation(const Launch& p, const mma::Ac
                     const float u0 = fmaxf(-clamp, fminf(isa::round_bf16(acc[m][tile + 2].v[j0] * scale * w1u.x), clamp));
                     const float g1 = fminf(isa::round_bf16(acc[m][tile].v[j0 + 1] * scale * w1g.y), clamp);
                     const float u1 = fmaxf(-clamp, fminf(isa::round_bf16(acc[m][tile + 2].v[j0 + 1] * scale * w1u.y), clamp));
-                    const float s0 = p.silu_table[__float_as_uint(g0) >> 16];
-                    const float s1 = p.silu_table[__float_as_uint(g1) >> 16];
-                    const uint32_t pair = isa::bf16_pair(s0 * u0, s1 * u1);
+                    const uint32_t pair = isa::bf16_pair(silu_bf16(g0) * u0, silu_bf16(g1) * u1);
                     isa::store_bypass(dst_row + col / 2, pair);
                 }
             }
@@ -90,9 +146,17 @@ __device__ __forceinline__ void routed_store(const Launch& p, const mma::Accumul
     }
 }
 
-template <int MTiles>
+template <int MTiles, bool Coalesce = false>
 __device__ __forceinline__ void shared_store(const Launch& p, const mma::Accumulator (&acc)[MTiles][4],
                                              int rows, int base, int column, int lane, int row_offset = 0) {
+    float2 w2sf[Coalesce ? 8 : 1];
+    if constexpr (Coalesce) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int col = column * 64 + j * 8 + (lane % 4) * 2;
+            w2sf[j] = *reinterpret_cast<const float2*>(p.shared_w2_sf + col);
+        }
+    }
     #pragma unroll
     for (int m = 0; m < MTiles; ++m) {
         #pragma unroll
@@ -105,10 +169,14 @@ __device__ __forceinline__ void shared_store(const Launch& p, const mma::Accumul
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int index = (j & 1) * 4 + 2 * r;
-                const int col = column * 64 + j * 8 + (lane % 4) * 2;
-                const float2 w2sf = *reinterpret_cast<const float2*>(p.shared_w2_sf + col);
-                const float lo = acc[m][j / 2].v[index] * scale * w2sf.x;
-                const float hi = acc[m][j / 2].v[index + 1] * scale * w2sf.y;
+                const float2 sf = [&]() {
+                    if constexpr (Coalesce)
+                        return w2sf[j];
+                    const int col = column * 64 + j * 8 + (lane % 4) * 2;
+                    return *reinterpret_cast<const float2*>(p.shared_w2_sf + col);
+                }();
+                const float lo = acc[m][j / 2].v[index] * scale * sf.x;
+                const float hi = acc[m][j / 2].v[index + 1] * scale * sf.y;
                 pairs[j] = isa::bf16_pair(lo, hi);
             }
             auto* dst = reinterpret_cast<uint4*>(p.shared_out);
@@ -121,7 +189,7 @@ __device__ __forceinline__ void shared_store(const Launch& p, const mma::Accumul
     }
 }
 
-template <bool First, class Project>
+template <bool First, class Project, bool Coalesce = false>
 __device__ __forceinline__ void shared_epilogue(const Launch& p, const typename Project::Result& acc,
                                                 int rows, int base, int task) {
     const int lane = threadIdx.x % 32;
@@ -129,9 +197,9 @@ __device__ __forceinline__ void shared_epilogue(const Launch& p, const typename 
     const int logical_column = task + warp / Project::MWarps;
     const int row_offset = (warp % Project::MWarps) * TileM * Project::MPanels;
     if constexpr (First)
-        shared_activation<Project::MPanels>(p, acc.block, rows, base, logical_column, lane, row_offset);
+        shared_activation<Project::MPanels, Coalesce>(p, acc.block, rows, base, logical_column, lane, row_offset);
     else
-        shared_store<Project::MPanels>(p, acc.block, rows, base, logical_column, lane, row_offset);
+        shared_store<Project::MPanels, Coalesce>(p, acc.block, rows, base, logical_column, lane, row_offset);
 }
 
 // Four lanes share one K32 scale. Quantize the FP32 SwiGLU result directly.
@@ -194,20 +262,120 @@ __device__ __forceinline__ void activate(const Launch& p, const mma::Accumulator
     }
 }
 
+// Stage quantized MXFP4 outputs and scales in TSM to emit coalesced full-width
+// bypass stores per row and coalesced uint4 scale stores.
+template <int Rows, int ProjectRows, int NTile, typename Project, bool FullPanel>
+__device__ __forceinline__ void activate_staged(const Launch& p, const mma::Accumulator (&acc)[Project::MPanels][4],
+                                                int rows, int base, int col, uint8_t* memory) {
+    constexpr int RowU32 = Project::NWarps * 4;
+    constexpr int StrideU32 = RowU32 + 4;
+    constexpr int Pairs = Project::NWarps / 2;
+    constexpr int StageBytes = ProjectRows * (StrideU32 * 4 + Project::NWarps);
+    static_assert(Project::ScratchBytes >= StageBytes && (I / 2) % 16 == 0 && (NTile / 4) % 16 == 0);
+    const int tid = threadIdx.x;
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    const int sub = lane % 4;
+    const int warp_m = warp % Project::MWarps;
+    const int warp_n = warp / Project::MWarps;
+    const int panel_base = warp_m * 16 * Project::MPanels;
+    auto* mid_s = reinterpret_cast<uint32_t*>(memory);
+    auto* sf_s = memory + ProjectRows * StrideU32 * 4;
+    isa::sync_tsm();
+    #pragma unroll
+    for (int m = 0; m < Project::MPanels; ++m) {
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int first = panel_base + 16 * m + half * 8;
+            if constexpr (!FullPanel) {
+                if (first >= rows)
+                    continue;
+            }
+            const int row = first + lane / 4;
+            float values[8], peak = 0.f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int j = (i & 1) + (i & 2) * 2 + half * 2;
+                values[i] = swiglu(acc[m][i / 4].v[j], acc[m][i / 4 + 2].v[j], p.clamp);
+                peak = fmaxf(peak, fabsf(values[i]));
+            }
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 1, 4));
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 2, 4));
+            const uint32_t bits = __float_as_uint(fmaxf(peak, 1.e-10f));
+            const uint32_t exponent = (bits >> 23) - 2 + ((bits & 0x7fffffu) > 0x400000u);
+            const float inv = __uint_as_float((254 - exponent) << 23);
+            uint32_t bytes = 0;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                bytes |= uint32_t(isa::fp4_pair(values[2 * i] * inv, values[2 * i + 1] * inv)) << (i * 8);
+            const uint32_t a = __shfl_xor_sync(0xffffffff, bytes, 1, 4);
+            const uint32_t packed_col = __byte_perm(bytes, a, (sub & 1) ? 0x3715 : 0x6240);
+            const uint32_t other = __shfl_xor_sync(0xffffffff, packed_col, 2, 4);
+            const uint32_t packed = __byte_perm(packed_col, other, sub < 2 ? 0x5410 : 0x3276);
+            mid_s[row * StrideU32 + warp_n * 4 + sub] = packed;
+            if (sub == 0)
+                sf_s[((warp_n / 2) * ProjectRows + row) * 2 + (warp_n & 1)] = uint8_t(exponent);
+        }
+    }
+    isa::sync_tsm();
+    constexpr int RowU4 = Project::NWarps;
+    constexpr int StrideU4 = StrideU32 / 4;
+    constexpr int MidRowU4 = (I / 2) / 16;
+    const auto* mid_u4 = reinterpret_cast<const uint4*>(mid_s);
+    auto* dst_base = reinterpret_cast<uint4*>(p.mid + int64_t(base) * (I / 2) + col * (NTile / 4));
+    const int total_u4 = rows * RowU4;
+    for (int i = tid; i < total_u4; i += Project::Threads) {
+        const int r = i / RowU4;
+        const int v = i % RowU4;
+        isa::store_bypass(dst_base + int64_t(r) * MidRowU4 + v, mid_u4[r * StrideU4 + v]);
+    }
+    const auto* sf_u16 = reinterpret_cast<const uint16_t*>(sf_s);
+    auto* sf_dst = reinterpret_cast<uint16_t*>(p.mid_sf) + int64_t(base) * (I / 64) + int64_t(col * Pairs) * Rows;
+    if constexpr (Rows % 8 == 0 && ProjectRows % 8 == 0) {
+        const int vecs = rows / 8;
+        const int total_sf_u4 = Pairs * vecs;
+        for (int i = tid; i < total_sf_u4; i += Project::Threads) {
+            const int pair = i / vecs;
+            const int v = i % vecs;
+            const uint4 val = reinterpret_cast<const uint4*>(sf_u16 + pair * ProjectRows)[v];
+            isa::store_bypass(reinterpret_cast<uint4*>(sf_dst + int64_t(pair) * Rows) + v, val);
+        }
+        const int tail_start = vecs * 8;
+        if (tail_start < rows) {
+            const int rem = rows - tail_start;
+            for (int i = tid; i < Pairs * rem; i += Project::Threads) {
+                const int pair = i / rem;
+                const int r = tail_start + i % rem;
+                isa::store_bypass(sf_dst + int64_t(pair) * Rows + r, sf_u16[pair * ProjectRows + r]);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int pair = 0; pair < Pairs; ++pair) {
+            for (int r = tid; r < rows; r += Project::Threads)
+                isa::store_bypass(sf_dst + int64_t(pair) * Rows + r, sf_u16[pair * ProjectRows + r]);
+        }
+    }
+}
+
 template <int Rows, int NTile, typename Project, bool StagePadding>
 __device__ __forceinline__ void routed_staged_store(const Launch& p, const typename Project::Result& acc,
                                                     int live_rows, int base, int column, uint8_t* memory) {
     constexpr int Vectors = NTile / 8;
     static_assert(Vectors >= 32 && Vectors % 32 == 0);
+    // Pad row stride by one uint4 (+16B = +4 banks) when scratch allows to
+    // eliminate 8-way TSM bank conflicts on 512B-aligned rows.
+    constexpr int StrideV = (Vectors == 32 && Project::ScratchBytes >= Rows * (Vectors + 1) * int(sizeof(uint4)))
+                                ? (Vectors + 1) : Vectors;
     const int tid = threadIdx.x;
     const int warp = tid / 32;
     const int lane = tid % 32;
     const int warp_m = warp % Project::MWarps;
     const int warp_n = warp / Project::MWarps;
-    static_assert(Project::ScratchBytes >= Rows * NTile * sizeof(bf16));
+    static_assert(Project::ScratchBytes >= Rows * StrideV * int(sizeof(uint4)));
     auto* staging = reinterpret_cast<uint4*>(memory);
     // The staging area overlays the AIU buffers after their last consumer.
-    __syncthreads();
+    isa::sync_tsm();
     #pragma unroll
     for (int m = 0; m < Project::MPanels; ++m) {
         #pragma unroll
@@ -217,31 +385,34 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
                 // different M groups. Scatter only the live rows below.
                 const int row = m * TileM + lane / 4 + r * 8;
                 const auto packed = pack_return_row(acc.block[m], r);
-                auto* dst = staging + row * Vectors + warp_n * 8 + (lane % 4) * 2 + warp_m;
+                auto* dst = staging + row * StrideV + warp_n * 8 + (lane % 4) * 2 + warp_m;
                 dst[0] = packed.first;
-                dst[Project::MPanels * TileM * Vectors] = packed.second;
+                dst[Project::MPanels * TileM * StrideV] = packed.second;
             } else {
                 const int row = (warp_m * Project::MPanels + m) * TileM + lane / 4 + r * 8;
                 if (!StagePadding && row >= live_rows)
                     continue;
                 const auto packed = pack_return_row(acc.block[m], r);
-                auto* lane_values = staging + row * Vectors + warp_n * 8 + (lane % 4) * 2;
+                auto* lane_values = staging + row * StrideV + warp_n * 8 + (lane % 4) * 2;
                 lane_values[0] = packed.first;
                 lane_values[1] = packed.second;
             }
         }
     }
-    __syncthreads();
     constexpr int Batch = 2;
     constexpr int WarpsPerBlock = Project::Threads / 32;
-    // Each warp scatters several rows. Keep one peer per lane for each
-    // group of 32 ranks and select the group before broadcasting its address.
+    // Overlap peer-table and return-descriptor bypass loads with the staging barrier.
     const uint64_t low = reinterpret_cast<uint64_t>(p.peers[MaxRanks > 32 ? lane : lane % p.ranks]);
     uint64_t high = 0;
     if constexpr (MaxRanks > 32) {
         if (lane + 32 < p.ranks)
             high = reinterpret_cast<uint64_t>(p.peers[lane + 32]);
     }
+    static_assert(Rows <= WarpsPerBlock * 32);
+    const int fetch_row = warp + lane * WarpsPerBlock;
+    const uint32_t desc = fetch_row < live_rows
+        ? isa::load_bypass(p.return_rows + base + fetch_row) : 0u;
+    isa::sync_tsm();
     auto peer_at = [&](int i) {
         const uint64_t addr = MaxRanks > 32 && i >= 32 ? high : low;
         const uint32_t lo = __shfl_sync(0xffffffffu, uint32_t(addr), i & 31);
@@ -250,12 +421,6 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
     };
     const int rank = isa::first_lane(p.rank);
     const int scalar_column = isa::first_lane(column);
-    // Lane i fetches the descriptor for this warp's i-th row.
-    // All lanes then scatter each payload to the same destination.
-    static_assert(Rows <= WarpsPerBlock * 32);
-    const int fetch_row = warp + lane * WarpsPerBlock;
-    const uint32_t desc = fetch_row < live_rows
-        ? isa::load_bypass(p.return_rows + base + fetch_row) : 0u;
     auto descriptor_for = [&](int row) {
         return __shfl_sync(0xffffffffu, desc, row / WarpsPerBlock);
     };
@@ -269,7 +434,7 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
             destination += slot * (H / 8) + scalar_column * Vectors + lane;
             #pragma unroll
             for (int j = 0; j < Vectors; j += 32) {
-                const uint4 payload = isa::load_bulk_shared(staging + row * Vectors + lane + j);
+                const uint4 payload = isa::load_bulk_shared(staging + row * StrideV + lane + j);
                 comm::store_peer(destination + j, payload, dst == rank);
             }
         }
@@ -288,7 +453,7 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
         for (int i = 0; i < Batch; ++i) {
             const int source_row = row + i * WarpsPerBlock;
             descriptors[i] = descriptor_for(source_row);
-            payloads[i] = isa::load_bulk_shared(staging + source_row * Vectors + lane);
+            payloads[i] = isa::load_bulk_shared(staging + source_row * StrideV + lane);
         }
         #pragma unroll
         for (int i = 0; i < Batch; ++i)
@@ -297,7 +462,7 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
     }
     for (; row < live_rows; row += WarpsPerBlock) {
         const uint32_t descriptor = descriptor_for(row);
-        const uint4 payload = isa::load_bulk_shared(staging + row * Vectors + lane);
+        const uint4 payload = isa::load_bulk_shared(staging + row * StrideV + lane);
         scatter_row(descriptor >> ReturnPeerShift, int64_t(descriptor & ReturnSlotMask), payload);
     }
 }
@@ -388,10 +553,14 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
         const int owner = p.ranks == MaxRanks ? int(exp) / LocalExperts : int(exp) / (Experts / p.ranks);
         bool seen = exp >= uint64_t(Experts);
         while (__ballot_sync(0xffffffffu, seen) != 0xffffffffu) {
-            if (!seen) {
-                seen = isa::acquire(header(p, p.rank).outputs_ready + owner) == epoch;
-            }
+            if (!seen)
+                seen = isa::load_bypass(header(p, p.rank).outputs_ready + owner) == epoch;
+            if (__ballot_sync(0xffffffffu, seen) != 0xffffffffu)
+                isa::pause();
         }
+        // All return/shared payloads below are loaded via bypass (ldbl_bulk),
+        // so avoid a per-CTA CE-L2 WBINV acquire after observing outputs_ready.
+        asm volatile("" ::: "memory");
         __syncwarp();
         return valid;
     };
